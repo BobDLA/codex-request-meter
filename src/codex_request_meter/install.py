@@ -12,13 +12,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .pricing import bundled_pricing_path
+
 
 EVENTS = ("UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop")
 APP_NAME = "codex-request-meter"
-
-
-def bundled_pricing_path() -> Path:
-    return Path(__file__).resolve().parent / "data" / "pricing.json"
 
 
 def config_home() -> Path:

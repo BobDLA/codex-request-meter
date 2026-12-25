@@ -13,9 +13,10 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+
+from .pricing import PriceTable
 
 try:
     import fcntl
@@ -197,68 +198,6 @@ class Ledger:
         return records
 
 
-@dataclass(frozen=True)
-class PriceTable:
-    currency: str
-    models: dict[str, dict[str, float]]
-
-    @classmethod
-    def load(cls, path: Path) -> "PriceTable":
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            return cls("USD", {})
-        currency = raw.get("currency", "USD") if isinstance(raw, dict) else "USD"
-        models = raw.get("models", {}) if isinstance(raw, dict) else {}
-        if not isinstance(models, dict):
-            models = {}
-        normalized: dict[str, dict[str, float]] = {}
-        for model, rates in models.items():
-            if not isinstance(model, str) or not isinstance(rates, dict):
-                continue
-            normalized[model] = {
-                key: float(value)
-                for key, value in rates.items()
-                if key in {
-                    "input_per_million",
-                    "cached_input_per_million",
-                    "cache_write_input_per_million",
-                    "output_per_million",
-                }
-                and isinstance(value, (int, float))
-            }
-        return cls(str(currency), normalized)
-
-    def rates_for(self, model: str) -> dict[str, float] | None:
-        if model in self.models:
-            return self.models[model]
-        for pattern, rates in self.models.items():
-            if pattern.endswith("*") and model.startswith(pattern[:-1]):
-                return rates
-        return None
-
-    def estimate(self, model: str, usage: dict[str, int]) -> float | None:
-        rates = self.rates_for(model)
-        if not rates:
-            return None
-        required = (
-            "input_per_million",
-            "cached_input_per_million",
-            "cache_write_input_per_million",
-            "output_per_million",
-        )
-        if any(key not in rates for key in required):
-            return None
-        cached = usage.get("cached_input_tokens", 0)
-        cache_write = usage.get("cache_write_input_tokens", 0)
-        plain_input = max(0, usage.get("input_tokens", 0) - cached - cache_write)
-        cost = plain_input * rates["input_per_million"]
-        cost += cached * rates["cached_input_per_million"]
-        cost += cache_write * rates["cache_write_input_per_million"]
-        cost += usage.get("output_tokens", 0) * rates["output_per_million"]
-        return cost / 1_000_000
-
-
 def _record_kind(records: Iterable[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
     return [record for record in records if record.get("kind") == kind]
 
@@ -317,6 +256,11 @@ def _collect_children(
         total = add_usage(total, usage)
         count += 1
         child_cost = record.get("cost")
+        if child_cost is None:
+            child_cost = pricing.estimate(str(record.get("model", "")), usage)
+        elif str(record.get("currency", "")).upper() != pricing.currency.upper():
+            # An old subagent amount without currency cannot be safely combined.
+            child_cost = None
         if isinstance(child_cost, (int, float)):
             total_cost += float(child_cost)
         else:
@@ -410,13 +354,13 @@ def _handle_subagent_stop(payload: dict[str, Any], ledger: Ledger, pricing: Pric
         and record.get("transcript_path") == child_path
         and record.get("turn_id") == str(payload.get("turn_id", ""))
     ]
-    baseline = max(starts, key=lambda record: record.get("timestamp", 0), default={}).get(
-        "baseline", zero_usage()
-    )
+    start_record = max(starts, key=lambda record: record.get("timestamp", 0), default={})
+    baseline = start_record.get("baseline", zero_usage())
     final = read_transcript_usage(child_path)
     if final is None:
         return
     record = _base_record(payload, "subagent_complete")
+    record["model"] = str(payload.get("model") or start_record.get("model") or "")
     record.update(
         {
             "parent_transcript_path": parent_path,
@@ -427,6 +371,7 @@ def _handle_subagent_stop(payload: dict[str, Any], ledger: Ledger, pricing: Pric
         }
     )
     record["cost"] = pricing.estimate(record["model"], record["usage"])
+    record["currency"] = pricing.currency
     ledger.append(record)
 
 
@@ -447,7 +392,8 @@ def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -
     end = _timestamp()
     start = float(start_record.get("timestamp", end))
     root_usage = subtract_usage(final, normalize_usage(start_record.get("baseline")))
-    root_cost = pricing.estimate(str(payload.get("model", "")), root_usage)
+    model = str(payload.get("model") or start_record.get("model") or "")
+    root_cost = pricing.estimate(model, root_usage)
     child_usage, child_cost, child_count, child_known = _collect_children(
         records, transcript_path or "", start, end, pricing, set()
     )
@@ -460,9 +406,10 @@ def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -
         "session_id": session_id,
         "turn_id": turn_id,
         "transcript_path": transcript_path,
-        "model": str(payload.get("model", "")),
+        "model": model,
         "usage": aggregate,
         "cost": cost,
+        "currency": pricing.currency,
         "subagent_count": child_count,
     }
     prior = [
@@ -474,9 +421,20 @@ def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -
     session_cost = 0.0
     session_known = True
     for record in prior:
-        session_usage = add_usage(session_usage, normalize_usage(record.get("usage")))
-        if isinstance(record.get("cost"), (int, float)):
-            session_cost += float(record["cost"])
+        usage = normalize_usage(record.get("usage"))
+        session_usage = add_usage(session_usage, usage)
+        prior_cost = record.get("cost")
+        record_currency = record.get("currency")
+        if record_currency is None:
+            # Older records only include the currency in their display message.
+            amount = str(record.get("message", "")).partition(" tok / ")[2]
+            record_currency = amount.partition("  [")[0].rpartition(" ")[0]
+        if prior_cost is None and record.get("subagent_count") == 0:
+            prior_cost = pricing.estimate(str(record.get("model", "")), usage)
+        elif str(record_currency).upper() != pricing.currency.upper():
+            prior_cost = None
+        if isinstance(prior_cost, (int, float)):
+            session_cost += float(prior_cost)
         else:
             session_known = False
     session_usage = add_usage(session_usage, aggregate)
@@ -515,15 +473,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         event = payload.get("hook_event_name")
         ledger = Ledger(args.data_dir)
-        pricing = PriceTable.load(args.pricing)
         if event == "UserPromptSubmit":
             _handle_prompt_submit(payload, ledger)
         elif event == "SubagentStart":
             _handle_subagent_start(payload, ledger)
         elif event == "SubagentStop":
-            _handle_subagent_stop(payload, ledger, pricing)
+            _handle_subagent_stop(payload, ledger, PriceTable.load(args.pricing))
         elif event == "Stop":
-            message = _handle_stop(payload, ledger, pricing)
+            message = _handle_stop(payload, ledger, PriceTable.load(args.pricing))
             print(json.dumps({"continue": True, "systemMessage": message}))
         return 0
     except Exception as error:  # Hooks must never stop the agent because metering failed.

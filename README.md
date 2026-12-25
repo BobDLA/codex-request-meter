@@ -50,11 +50,18 @@ python3 scripts/install_codex_meter.py
 
 ## Configure prices
 
-Prices are USD per one million tokens. The bundled table matches the rates
-supplied for the GPT-5.6 family; edit the user pricing file above when the
-provider changes. `meter/pricing.json` and
-`src/codex_request_meter/data/pricing.json` are the repository copies of the
-same default table.
+Prices are per one million tokens. The hook checks your pricing file first.
+For missing models on a USD table it reads CC Switch's local
+`~/.cc-switch/cc-switch.db` price table, then checks the bundled defaults.
+Updates to the CC Switch table take effect on the next hook invocation.
+CC Switch manages its own upstream price sync, which can be enabled under
+Usage → Settings → Pricing. The meter can use its configured and bundled
+prices when CC Switch is unavailable.
+
+`meter/pricing.json` and `src/codex_request_meter/data/pricing.json` contain
+the same defaults. They include the supplied GPT-5.6 rates and distinct
+[Fireworks Standard and Flex rates](https://fireworks.ai/pricing) for
+DeepSeek V4.1 Flash 1214.
 
 | Model | Input | Cached input | Output |
 | --- | ---: | ---: | ---: |
@@ -62,16 +69,17 @@ same default table.
 | `gpt-5.6-terra` | $2.50 | $0.25 | $15.00 |
 | `gpt-5.6-luna` | $1.00 | $0.10 | $6.00 |
 
-The meter also accepts a cache-write rate because Codex transcripts can expose
-that bucket. Since the supplied price list has no separate cache-write price,
-cache writes use the corresponding ordinary input rate. If a provider has a
-different cache-write price, replace that field for the affected model.
-
 The meter distinguishes ordinary input, cached input, cache-write input, and
-output tokens. All four rates must be configured for a cost estimate. Reasoning
-output is included in the provider's output count and is not charged twice. If
-the model is not in the table, the TUI still reports exact tokens and displays
-`USD n/a` instead of claiming a false cost.
+output tokens. Input and output rates are required for an estimate. Cache rates
+are required when the corresponding token count is nonzero. Reasoning output
+is included in the provider's output count. Estimates use the matched model's
+base rates. Long-context surcharges and service tiers that share a model ID
+may differ from the estimate.
+
+When a required rate is unavailable, the hook still shows tokens and displays
+`USD n/a` for the cost. The session total can estimate previously unpriced
+turns when the ledger records zero subagents. This uses the current configured
+rates and leaves the historical ledger entries as recorded.
 
 ## Verify
 

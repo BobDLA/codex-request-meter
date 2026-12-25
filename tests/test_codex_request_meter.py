@@ -1,7 +1,9 @@
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
@@ -73,7 +75,8 @@ class MeterTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        self.pricing = PriceTable.load(self.pricing_path)
+        self.cc_switch_db = self.root / "cc-switch.db"
+        self.pricing = PriceTable.load(self.pricing_path, cc_switch_db=self.cc_switch_db)
         self.transcript = self.root / "root.jsonl"
         write_transcript(self.transcript, [usage(100, 20, 10)])
 
@@ -87,7 +90,10 @@ class MeterTests(unittest.TestCase):
         self.assertEqual(read_transcript_usage(self.transcript), expected)
 
     def test_gpt56_prices_match_supplied_rates(self):
-        pricing = PriceTable.load(Path(__file__).parents[1] / "meter" / "pricing.json")
+        pricing = PriceTable.load(
+            Path(__file__).parents[1] / "meter" / "pricing.json",
+            cc_switch_db=self.cc_switch_db,
+        )
         usage_value = {
             "input_tokens": 1_000_000,
             "cached_input_tokens": 0,
@@ -97,6 +103,93 @@ class MeterTests(unittest.TestCase):
         self.assertEqual(pricing.estimate("gpt-5.6-sol", usage_value), 35)
         self.assertEqual(pricing.estimate("gpt-5.6-terra", usage_value), 17.5)
         self.assertEqual(pricing.estimate("gpt-5.6-luna", usage_value), 7)
+
+    def test_cc_switch_reads_updates_and_preserves_user_overrides(self):
+        with closing(sqlite3.connect(self.cc_switch_db)) as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute(
+                """
+                CREATE TABLE model_pricing (
+                    model_id TEXT PRIMARY KEY,
+                    input_cost_per_million TEXT,
+                    output_cost_per_million TEXT,
+                    cache_read_cost_per_million TEXT,
+                    cache_creation_cost_per_million TEXT
+                )
+                """
+            )
+            connection.executemany(
+                "INSERT INTO model_pricing VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("test-model", "9", "9", "9", "9"),
+                    ("gpt-6.3-astra", "8", "40", "0.4", "10"),
+                    ("gpt-6.3-astra-high", "8", "40", "0.4", "10"),
+                    ("gpt-6.2-sol", "2", "10", None, None),
+                    ("accounts/fireworks/models/deepseek-v4p1-flash-1214", "9", "9", None, None),
+                    ("deepseek-v4p1-flash-1214-flex", "0.075", "0.8", "0", "0"),
+                ],
+            )
+            connection.commit()
+            priced = usage(1_000_000, 200_000, 1_000_000)
+            priced["cache_write_input_tokens"] = 300_000
+            self.assertAlmostEqual(self.pricing.estimate("test-model", priced), 2.6)
+            self.assertAlmostEqual(self.pricing.estimate("gpt-6.3-astra@high", priced), 47.08)
+            self.assertEqual(
+                self.pricing.estimate("gpt-6.2-sol", usage(1_000_000, 0, 1_000_000)),
+                12,
+            )
+            self.assertIsNone(self.pricing.estimate("gpt-6.2-sol", priced))
+            self.assertIsNone(self.pricing.estimate("gpt-6.3-astra-flex", priced))
+            self.assertIsNone(self.pricing.estimate("gpt-6.3-astra-2026-12-01", priced))
+            self.assertIsNone(PriceTable("EUR", {}, self.cc_switch_db).estimate("gpt-6.3-astra", priced))
+            self.assertAlmostEqual(
+                self.pricing.estimate("ccs-fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214", priced),
+                0.7206,
+            )
+            self.assertAlmostEqual(
+                self.pricing.estimate("ccs-fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex", priced),
+                0.86,
+            )
+            overrides = PriceTable(
+                "USD",
+                {
+                    model: {"input_per_million": 3, "output_per_million": output}
+                    for model, output in (
+                        ("gpt-6.3-astra", 11),
+                        ("gpt-6.3-astra@xhigh", 17),
+                        ("accounts/fireworks/models/*", 11),
+                    )
+                },
+                self.cc_switch_db,
+            )
+            for model, expected in (
+                ("gpt-6.3-astra@high", 14),
+                ("gpt-6.3-astra-xhigh", 20),
+                ("ccs-fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214", 14),
+            ):
+                with self.subTest(model=model):
+                    self.assertEqual(overrides.estimate(model, usage(1_000_000, 0, 1_000_000)), expected)
+
+            connection.execute(
+                "UPDATE model_pricing SET output_cost_per_million = ? WHERE model_id = ?",
+                ("50", "gpt-6.3-astra"),
+            )
+            connection.commit()
+            fresh = PriceTable.load(self.pricing_path, cc_switch_db=self.cc_switch_db)
+            self.assertAlmostEqual(fresh.estimate("gpt-6.3-astra", priced), 57.08)
+
+    def test_fireworks_prices_distinguish_standard_and_flex(self):
+        self.cc_switch_db.write_text("not a database", encoding="utf-8")
+        priced = usage(1_000_000, 200_000, 1_000_000)
+        priced["cache_write_input_tokens"] = 300_000
+        prefix = "ccs-fireworks/accounts/fireworks/"
+        standard = prefix + "models/deepseek-v4p1-flash-1214"
+        flex = prefix + "routers/deepseek-v4p1-flash-1214-flex"
+        self.assertAlmostEqual(self.pricing.estimate(standard, priced), 0.7206)
+        self.assertAlmostEqual(self.pricing.estimate(flex, priced), 0.66)
+        self.assertIsNone(self.pricing.estimate(flex + "-spot", priced))
+        self.assertIsNone(self.pricing.estimate(standard.replace("1214", "1017"), priced))
+        self.assertIsNone(self.pricing.estimate(standard.replace("ccs-fireworks", "other"), priced))
 
     def test_package_bundles_pricing_and_generates_portable_hook(self):
         target = self.root / "config" / "pricing.json"
@@ -173,6 +266,20 @@ class MeterTests(unittest.TestCase):
         self.assertTrue(known)
         self.assertIsNotNone(cost)
 
+        completed = records[-1]
+        completed["cost"] = 7
+        _, cost, _, known = _collect_children(
+            records, str(self.transcript), 0, 9999999999, self.pricing, set()
+        )
+        self.assertTrue(known)
+        self.assertEqual(cost, 7)
+        completed.pop("currency")
+        _, cost, _, known = _collect_children(
+            records, str(self.transcript), 0, 9999999999, self.pricing, set()
+        )
+        self.assertFalse(known)
+        self.assertIsNone(cost)
+
     def test_unknown_price_keeps_token_summary(self):
         ledger = Ledger(self.data)
         payload = {
@@ -197,6 +304,37 @@ class MeterTests(unittest.TestCase):
         )
         self.assertIn("Prompt 100 tok", message)
         self.assertIn("USD n/a", message)
+
+    def test_session_estimates_older_unpriced_turn_without_subagents(self):
+        ledger = Ledger(self.data)
+        prior = {
+            "kind": "prompt_complete",
+            "session_id": "session",
+            "turn_id": "old-turn",
+            "model": "test-model",
+            "usage": usage(1_000_000, 0, 1_000_000),
+            "subagent_count": 0,
+            "cost": None,
+            "message": "Prompt 2,000,000 tok / EUR n/a",
+        }
+        ledger.append(prior)
+        ledger.append({
+            **prior,
+            "turn_id": "charged-turn",
+            "cost": 4,
+            "message": "Prompt 2,000,000 tok / USD 4.0000",
+        })
+        payload = {
+            "session_id": "session",
+            "turn_id": "new-turn",
+            "model": "test-model",
+            "transcript_path": str(self.transcript),
+        }
+        _handle_prompt_submit(payload, ledger)
+        write_transcript(self.transcript, [usage(1_000_100, 20, 1_000_010)])
+        message = _handle_stop(payload, ledger, self.pricing)
+        self.assertIn("Session 6,000,000 tok / USD 10.0000", message)
+        self.assertEqual(ledger.read()[0], prior)
 
     def test_installer_preserves_existing_hooks_and_is_idempotent(self):
         hooks_path = self.root / "hooks.json"
