@@ -59,15 +59,22 @@ Usage → Settings → Pricing. The meter can use its configured and bundled
 prices when CC Switch is unavailable.
 
 `meter/pricing.json` and `src/codex_request_meter/data/pricing.json` contain
-the same defaults. They include the supplied GPT-5.6 rates and distinct
-[Fireworks Standard and Flex rates](https://fireworks.ai/pricing) for
+the same defaults. They include the supplied GPT-5.6 and GPT-6 Astra rates and
+distinct [Fireworks Standard and Flex rates](https://fireworks.ai/pricing) for
 DeepSeek V4.1 Flash 1214.
 
-| Model | Input | Cached input | Output |
-| --- | ---: | ---: | ---: |
-| `gpt-5.6` / `gpt-5.6-sol` | $5.00 | $0.50 | $30.00 |
-| `gpt-5.6-terra` | $2.50 | $0.25 | $15.00 |
-| `gpt-5.6-luna` | $1.00 | $0.10 | $6.00 |
+| Model | Input | Cached input | Cache write | Output |
+| --- | ---: | ---: | ---: | ---: |
+| `gpt-5.6` / `gpt-5.6-sol` | $5.00 | $0.50 | $5.00 | $30.00 |
+| `gpt-5.6-terra` | $2.50 | $0.25 | $2.50 | $15.00 |
+| `gpt-5.6-luna` | $1.00 | $0.10 | $1.00 | $6.00 |
+| `gpt-6-astra` | $10.00 | $1.00 | $12.50 | $50.00 |
+
+The meter accepts separate cache-write rates because Codex transcripts can
+expose that bucket. For models whose supplied price list has no separate
+cache-write price, cache writes use the corresponding ordinary input rate. If a
+provider has a different cache-write price, replace that field for the affected
+model.
 
 The meter distinguishes ordinary input, cached input, cache-write input, and
 output tokens. Input and output rates are required for an estimate. Cache rates

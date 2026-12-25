@@ -89,7 +89,7 @@ class MeterTests(unittest.TestCase):
         expected["cache_write_input_tokens"] = 0
         self.assertEqual(read_transcript_usage(self.transcript), expected)
 
-    def test_gpt56_prices_match_supplied_rates(self):
+    def test_model_prices_match_supplied_rates(self):
         pricing = PriceTable.load(
             Path(__file__).parents[1] / "meter" / "pricing.json",
             cc_switch_db=self.cc_switch_db,
@@ -103,6 +103,24 @@ class MeterTests(unittest.TestCase):
         self.assertEqual(pricing.estimate("gpt-5.6-sol", usage_value), 35)
         self.assertEqual(pricing.estimate("gpt-5.6-terra", usage_value), 17.5)
         self.assertEqual(pricing.estimate("gpt-5.6-luna", usage_value), 7)
+
+        astra_rates = pricing.rates_for("gpt-6-astra")
+        self.assertEqual(
+            astra_rates,
+            {
+                "input_per_million": 10,
+                "cached_input_per_million": 1,
+                "cache_write_input_per_million": 12.5,
+                "output_per_million": 50,
+            },
+        )
+        astra_usage = {
+            "input_tokens": 1_000_000,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 250_000,
+            "output_tokens": 1_000_000,
+        }
+        self.assertEqual(pricing.estimate("gpt-6-astra", astra_usage), 60.625)
 
     def test_cc_switch_reads_updates_and_preserves_user_overrides(self):
         with closing(sqlite3.connect(self.cc_switch_db)) as connection:
