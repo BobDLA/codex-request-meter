@@ -1,17 +1,42 @@
 # Codex Request Meter
 
-This repository contains a Codex hook that reports usage for one user prompt,
-including thread-spawned subagents. The completed result is rendered inside the
-Codex TUI as a hook log, for example:
+This repository contains a Codex hook that reports usage and model-call count
+for one user prompt, including thread-spawned subagents. The completed result
+is rendered inside the Codex TUI as a hook log, for example:
 
 ```text
-Prompt 12,345 tok / USD 0.0123  [in 10,000 | cache 8,000 | out 2,345 | agents 2]  Session 98,765 tok / USD 0.1042
+Prompt 12,345 tok / USD 0.0123  [in 10,000 | cache 8,000 | out 2,345 | agents 2 | calls 9]  Session 98,765 tok / USD 0.1042
 ```
+
+`calls` is the number of model responses in the prompt turn, including model
+calls made by subagents and nested subagents. Newer Codex rollouts identify
+each response with `token_usage_record`; older rollouts fall back to distinct
+cumulative `token_count` updates within the turn.
 
 The session's built-in `used-tokens` status-line item remains available. The
 meter's session figure additionally includes subagents. The compact summary
 uses Codex's normal transcript styling; hook `systemMessage` does not expose a
 stable color field, so the hook deliberately avoids raw ANSI escape sequences.
+
+The ChatGPT desktop app can execute these hooks, but its current GUI does not
+render hook `systemMessage` output as a transcript message. To show completed
+summaries outside the conversation, install with the optional desktop
+notification channel:
+
+```bash
+codex-request-meter-install --desktop-notification
+```
+
+On macOS, install `terminal-notifier` for the reliable notification backend:
+
+```bash
+brew install terminal-notifier
+```
+
+The hook falls back to `osascript` when it is unavailable. Start a new
+ChatGPT/Codex thread after reinstalling and approve the hook again if the app
+asks. The ledger remains the source of record at
+`~/.codex/request-meter/events.jsonl`.
 
 ## Install
 

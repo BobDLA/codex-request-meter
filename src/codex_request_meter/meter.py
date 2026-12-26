@@ -3,7 +3,8 @@
 
 The script is intended to be used as a Codex command hook. Hook input is JSON
 on stdin; Stop hooks return a JSON object containing ``systemMessage`` so the
-summary appears in the Codex TUI transcript without becoming model context.
+summary can appear in Codex surfaces that render hook output without becoming
+model context. An optional desktop notification provides a GUI-visible channel.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -145,12 +148,137 @@ def read_transcript_usage(path: str | Path | None, retries: int = 4) -> dict[str
     return None
 
 
+def count_transcript_llm_calls(
+    path: str | Path | None,
+    turn_id: str = "",
+    baseline: dict[str, int] | None = None,
+    final: dict[str, int] | None = None,
+    retries: int = 4,
+) -> int:
+    """Count model responses for one turn in a rollout transcript.
+
+    Newer rollouts emit one ``token_usage_record`` per model response with a
+    ``turn_id`` and ``response_id``. Older rollouts only emit cumulative
+    ``token_count`` updates, so fall back to counting distinct cumulative totals
+    between the turn's baseline and final usage.
+    """
+
+    if not path:
+        return 0
+    transcript = Path(path)
+    baseline_total = (
+        normalize_usage(baseline)["total_tokens"] if baseline is not None else 0
+    )
+    final_total = normalize_usage(final)["total_tokens"] if final is not None else None
+    for attempt in range(max(1, retries)):
+        response_ids: set[str] = set()
+        anonymous_responses = 0
+        matched_records = 0
+        cumulative_totals: set[int] = set()
+        try:
+            with transcript.open("rb") as handle:
+                for raw_line in handle:
+                    if (
+                        b"token_usage_record" not in raw_line
+                        and b"token_count" not in raw_line
+                    ):
+                        continue
+                    try:
+                        event = json.loads(raw_line)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    if event.get("type") == "token_usage_record":
+                        payload = event.get("payload")
+                        if not isinstance(payload, dict):
+                            continue
+                        record_turn = str(
+                            payload.get("turn_id") or payload.get("turnId") or ""
+                        )
+                        if turn_id and record_turn != turn_id:
+                            continue
+                        if not turn_id:
+                            thread_usage = payload.get("thread_token_usage") or payload.get(
+                                "threadTokenUsage"
+                            )
+                            if isinstance(thread_usage, dict):
+                                thread_total = normalize_usage(thread_usage)["total_tokens"]
+                                if thread_total <= baseline_total or (
+                                    final_total is not None and thread_total > final_total
+                                ):
+                                    continue
+                        matched_records += 1
+                        response_id = _path(
+                            payload.get("response_id") or payload.get("responseId")
+                        )
+                        if response_id:
+                            response_ids.add(response_id)
+                        else:
+                            anonymous_responses += 1
+                        continue
+                    usage = _token_usage_from_event(event)
+                    if usage is None:
+                        continue
+                    total = usage["total_tokens"]
+                    if total > baseline_total and (
+                        final_total is None or total <= final_total
+                    ):
+                        cumulative_totals.add(total)
+            if matched_records:
+                return len(response_ids) + anonymous_responses
+            return len(cumulative_totals)
+        except (FileNotFoundError, OSError):
+            pass
+        if attempt + 1 < retries:
+            time.sleep(0.05)
+    return 0
+
+
 def _timestamp() -> float:
     return time.time()
 
 
 def _path(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _notify_desktop(message: str) -> None:
+    """Best-effort display of a completed prompt summary outside the transcript."""
+
+    if sys.platform == "darwin":
+        notifier = shutil.which("terminal-notifier")
+        if notifier:
+            command = [
+                notifier,
+                "-title",
+                "Codex Request Meter",
+                "-message",
+                message,
+            ]
+        else:
+            command = [
+                "/usr/bin/osascript",
+                "-e",
+                f'display notification {json.dumps(message)} with title "Codex Request Meter"',
+            ]
+    elif sys.platform.startswith("linux"):
+        notifier = shutil.which("notify-send")
+        if not notifier:
+            return
+        command = [notifier, "Codex Request Meter", message]
+    else:
+        return
+    try:
+        subprocess.run(
+            command,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 class Ledger:
@@ -235,7 +363,7 @@ def _collect_children(
     end: float,
     pricing: PriceTable,
     visited: set[tuple[str, str]],
-) -> tuple[dict[str, int], float | None, int, bool]:
+) -> tuple[dict[str, int], float | None, int, int, bool]:
     direct = [
         record
         for record in records
@@ -247,6 +375,7 @@ def _collect_children(
     total_cost = 0.0
     cost_known = True
     count = 0
+    llm_call_count = 0
     for record in direct:
         key = _subagent_key(record)
         if key in visited:
@@ -255,6 +384,34 @@ def _collect_children(
         usage = normalize_usage(record.get("usage"))
         total = add_usage(total, usage)
         count += 1
+        explicit_calls = record.get("llm_call_count")
+        if isinstance(explicit_calls, (int, float)) and not isinstance(
+            explicit_calls, bool
+        ):
+            llm_call_count += max(0, int(explicit_calls))
+        else:
+            child_path = _path(record.get("agent_transcript_path"))
+            child_turn = str(record.get("turn_id") or "")
+            starts = [
+                candidate
+                for candidate in records
+                if candidate.get("kind") == "subagent_start"
+                and candidate.get("transcript_path") == child_path
+                and str(candidate.get("turn_id") or "") == child_turn
+            ]
+            start_record = max(
+                starts, key=lambda candidate: candidate.get("timestamp", 0), default=None
+            )
+            baseline = (
+                normalize_usage(start_record.get("baseline"))
+                if start_record is not None
+                else None
+            )
+            llm_call_count += count_transcript_llm_calls(
+                child_path,
+                child_turn,
+                baseline,
+            )
         child_cost = record.get("cost")
         if child_cost is None:
             child_cost = pricing.estimate(str(record.get("model", "")), usage)
@@ -267,17 +424,22 @@ def _collect_children(
             cost_known = False
         child_path = record.get("agent_transcript_path")
         if child_path:
-            nested_usage, nested_cost, nested_count, nested_known = _collect_children(
-                records, child_path, start, end, pricing, visited
-            )
+            (
+                nested_usage,
+                nested_cost,
+                nested_count,
+                nested_llm_calls,
+                nested_known,
+            ) = _collect_children(records, child_path, start, end, pricing, visited)
             total = add_usage(total, nested_usage)
             count += nested_count
+            llm_call_count += nested_llm_calls
             if nested_cost is not None:
                 total_cost += nested_cost
             else:
                 cost_known = False
             cost_known = cost_known and nested_known
-    return total, total_cost if cost_known else None, count, cost_known
+    return total, total_cost if cost_known else None, count, llm_call_count, cost_known
 
 
 def _format_tokens(value: int) -> str:
@@ -295,6 +457,7 @@ def _summary_message(
     session_cost: float | None,
     currency: str,
     subagent_count: int,
+    llm_call_count: int,
 ) -> str:
     return (
         f"Prompt {_format_tokens(aggregate['total_tokens'])} tok / "
@@ -302,7 +465,7 @@ def _summary_message(
         f"in {_format_tokens(aggregate['input_tokens'])} | "
         f"cache {_format_tokens(aggregate['cached_input_tokens'])} | "
         f"out {_format_tokens(aggregate['output_tokens'])} | "
-        f"agents {subagent_count}]  "
+        f"agents {subagent_count} | calls {llm_call_count}]  "
         f"Session {_format_tokens(session_usage['total_tokens'])} tok / "
         f"{_format_cost(session_cost, currency)}"
     )
@@ -361,13 +524,20 @@ def _handle_subagent_stop(payload: dict[str, Any], ledger: Ledger, pricing: Pric
         return
     record = _base_record(payload, "subagent_complete")
     record["model"] = str(payload.get("model") or start_record.get("model") or "")
+    child_baseline = normalize_usage(baseline)
     record.update(
         {
             "parent_transcript_path": parent_path,
             "agent_transcript_path": child_path,
             "agent_id": str(payload.get("agent_id", "")),
             "agent_type": str(payload.get("agent_type", "")),
-            "usage": subtract_usage(final, normalize_usage(baseline)),
+            "usage": subtract_usage(final, child_baseline),
+            "llm_call_count": count_transcript_llm_calls(
+                child_path,
+                str(payload.get("turn_id", "")),
+                child_baseline,
+                final,
+            ),
         }
     )
     record["cost"] = pricing.estimate(record["model"], record["usage"])
@@ -391,12 +561,21 @@ def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -
 
     end = _timestamp()
     start = float(start_record.get("timestamp", end))
-    root_usage = subtract_usage(final, normalize_usage(start_record.get("baseline")))
+    root_baseline = normalize_usage(start_record.get("baseline"))
+    root_usage = subtract_usage(final, root_baseline)
+    root_llm_calls = count_transcript_llm_calls(
+        transcript_path, turn_id, root_baseline, final
+    )
     model = str(payload.get("model") or start_record.get("model") or "")
     root_cost = pricing.estimate(model, root_usage)
-    child_usage, child_cost, child_count, child_known = _collect_children(
-        records, transcript_path or "", start, end, pricing, set()
-    )
+    (
+        child_usage,
+        child_cost,
+        child_count,
+        child_llm_calls,
+        child_known,
+    ) = _collect_children(records, transcript_path or "", start, end, pricing, set())
+    llm_call_count = root_llm_calls + child_llm_calls
     aggregate = add_usage(root_usage, child_usage)
     cost = None if root_cost is None or not child_known else root_cost + (child_cost or 0.0)
 
@@ -411,6 +590,7 @@ def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -
         "cost": cost,
         "currency": pricing.currency,
         "subagent_count": child_count,
+        "llm_call_count": llm_call_count,
     }
     prior = [
         record
@@ -449,6 +629,7 @@ def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -
         session_cost if session_known else None,
         pricing.currency,
         child_count,
+        llm_call_count,
     )
     ledger.append(completed)
     return completed["message"]
@@ -461,6 +642,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--data-dir",
         type=Path,
         default=Path(os.environ.get("CODEX_METER_DATA_DIR", Path.home() / ".codex/request-meter")),
+    )
+    parser.add_argument(
+        "--desktop-notification",
+        action="store_true",
+        help="Show completed prompt summaries through the desktop notification service.",
     )
     return parser.parse_args(argv)
 
@@ -482,6 +668,8 @@ def main(argv: list[str] | None = None) -> int:
         elif event == "Stop":
             message = _handle_stop(payload, ledger, PriceTable.load(args.pricing))
             print(json.dumps({"continue": True, "systemMessage": message}))
+            if args.desktop_notification:
+                _notify_desktop(message)
         return 0
     except Exception as error:  # Hooks must never stop the agent because metering failed.
         if payload.get("hook_event_name") == "Stop" if "payload" in locals() else False:

@@ -39,20 +39,27 @@ def ensure_pricing(path: Path) -> Path:
     return path
 
 
-def hook_command(pricing: Path | None = None) -> str:
-    return shlex.join(
-        [
-            sys.executable,
-            "-m",
-            "codex_request_meter.meter",
-            "--pricing",
-            str(pricing or default_pricing_path()),
-        ]
+def hook_command(
+    pricing: Path | None = None,
+    desktop_notification: bool = False,
+) -> str:
+    command = [
+        sys.executable,
+        "-m",
+        "codex_request_meter.meter",
+        "--pricing",
+        str(pricing or default_pricing_path()),
+    ]
+    if desktop_notification:
+        command.append("--desktop-notification")
+    return shlex.join(command)
+
+
+def is_meter_command(command: object) -> bool:
+    return isinstance(command, str) and (
+        "scripts/codex_request_meter.py" in command
+        or "-m codex_request_meter.meter" in command
     )
-
-
-def is_legacy_meter_command(command: object) -> bool:
-    return isinstance(command, str) and "scripts/codex_request_meter.py" in command
 
 
 def merge_hooks(path: Path, command: str) -> dict:
@@ -81,7 +88,7 @@ def merge_hooks(path: Path, command: str) -> dict:
                 if not (
                     isinstance(handler, dict)
                     and handler.get("type") == "command"
-                    and is_legacy_meter_command(handler.get("command"))
+                    and is_meter_command(handler.get("command"))
                 )
             ]
         groups[:] = [
@@ -124,6 +131,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--pricing", type=Path)
     parser.add_argument("--codex-home", type=Path)
+    parser.add_argument("--desktop-notification", action="store_true")
     args = parser.parse_args()
     pricing = args.pricing or default_pricing_path()
     if not args.dry_run:
@@ -132,7 +140,7 @@ def main() -> int:
         os.environ.get("CODEX_HOME", Path.home() / ".codex")
     )
     path = codex_home / "hooks.json"
-    command = hook_command(pricing)
+    command = hook_command(pricing, desktop_notification=args.desktop_notification)
     merged = merge_hooks(path, command)
     if args.dry_run:
         print(json.dumps(merged, ensure_ascii=False, indent=2))
