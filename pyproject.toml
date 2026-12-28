@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-request-meter"
-version = "0.1.0"
+version = "0.2.10"
 description = "Request-level token and cost metering hooks for Codex"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,9 +23,13 @@ Repository = "https://github.com/BobDLA/codex-request-meter"
 [project.scripts]
 codex-request-meter = "codex_request_meter.meter:main"
 codex-request-meter-install = "codex_request_meter.install:main"
+codex-request-meter-hud = "codex_request_meter.hud:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-codex_request_meter = ["data/pricing.json"]
+codex_request_meter = [
+  "data/pricing.json",
+  "CodexMeterHUD.swift",
+]

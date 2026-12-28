@@ -18,7 +18,7 @@ RATE_FIELDS = (
     "cached_input_per_million",
     "cache_write_input_per_million",
 )
-FIREWORKS_PREFIX = "ccs-fireworks/"
+CC_SWITCH_PREFIX = re.compile(r"ccs-[^/]+/")
 FIREWORKS_FLEX = "deepseek-v4p1-flash-1214-flex"
 FIREWORKS_FLEX_PATH = f"accounts/fireworks/routers/{FIREWORKS_FLEX}"
 GPT_EFFORT = re.compile(r"(gpt-[a-z0-9.-]+)[@-](minimal|low|medium|high|xhigh)")
@@ -62,20 +62,23 @@ def _valid_rates(rates: dict) -> dict[str, float]:
 
 
 def _model_ids(model: str) -> tuple[str, ...]:
-    if model.startswith(FIREWORKS_PREFIX):
-        path = model[len(FIREWORKS_PREFIX):]
-        if path.startswith(("accounts/fireworks/models/", "accounts/fireworks/routers/")):
-            if path == FIREWORKS_FLEX_PATH:
-                return model, path, FIREWORKS_FLEX
-            return model, path
-    if model == FIREWORKS_FLEX_PATH:
-        return model, FIREWORKS_FLEX
-    match = GPT_EFFORT.fullmatch(model)
-    if match:
-        base, effort = match.groups()
-        separator = "-" if "@" in model else "@"
-        return model, f"{base}{separator}{effort}", base
-    return (model,)
+    ids = [model]
+    prefix = CC_SWITCH_PREFIX.match(model)
+    if prefix:
+        stripped = model[prefix.end():]
+        if stripped:
+            ids.append(stripped)
+    for candidate in list(ids):
+        match = GPT_EFFORT.fullmatch(candidate)
+        if match:
+            base, effort = match.groups()
+            separator = "-" if "@" in candidate else "@"
+            for alias in (f"{base}{separator}{effort}", base):
+                if alias not in ids:
+                    ids.append(alias)
+        if candidate == FIREWORKS_FLEX_PATH and FIREWORKS_FLEX not in ids:
+            ids.append(FIREWORKS_FLEX)
+    return tuple(ids)
 
 
 @dataclass(frozen=True)

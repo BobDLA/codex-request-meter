@@ -11,6 +11,7 @@ if str(_SRC) not in sys.path:
 from codex_request_meter.meter import *  # noqa: F401,F403,E402
 from codex_request_meter.meter import (  # noqa: E402
     _collect_children,
+    _handle_model_request,
     _handle_prompt_submit,
     _handle_stop,
     _handle_subagent_start,

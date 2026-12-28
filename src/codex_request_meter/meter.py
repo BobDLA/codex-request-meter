@@ -243,7 +243,12 @@ def _path(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _notify_desktop(message: str) -> None:
+def _notify_desktop(
+    message: str,
+    *,
+    subtitle: str | None = None,
+    group: str | None = None,
+) -> None:
     """Best-effort display of a completed prompt summary outside the transcript."""
 
     if sys.platform == "darwin":
@@ -256,17 +261,23 @@ def _notify_desktop(message: str) -> None:
                 "-message",
                 message,
             ]
+            if subtitle:
+                command.extend(["-subtitle", subtitle])
+            if group:
+                command.extend(["-group", group])
         else:
+            body = f"{subtitle} — {message}" if subtitle else message
             command = [
                 "/usr/bin/osascript",
                 "-e",
-                f'display notification {json.dumps(message)} with title "Codex Request Meter"',
+                f'display notification {json.dumps(body)} with title "Codex Request Meter"',
             ]
     elif sys.platform.startswith("linux"):
         notifier = shutil.which("notify-send")
         if not notifier:
             return
-        command = [notifier, "Codex Request Meter", message]
+        body = f"{subtitle} — {message}" if subtitle else message
+        command = [notifier, "Codex Request Meter", body]
     else:
         return
     try:
@@ -339,6 +350,40 @@ def _find_prompt_start(records: list[dict[str, Any]], session_id: str, turn_id: 
         and record.get("turn_id") == turn_id
     ]
     return max(matches, key=lambda record: record.get("timestamp", 0), default=None)
+
+
+def _record_cost(record: dict[str, Any], pricing: PriceTable) -> float | None:
+    usage = normalize_usage(record.get("usage"))
+    cost = record.get("cost")
+    record_currency = record.get("currency")
+    if record_currency is None:
+        # Older records only include the currency in their display message.
+        amount = str(record.get("message", "")).partition(" tok / ")[2]
+        record_currency = amount.partition("  [")[0].rpartition(" ")[0]
+    if cost is None and record.get("subagent_count") == 0:
+        cost = pricing.estimate(str(record.get("model", "")), usage)
+    elif str(record_currency).upper() != pricing.currency.upper():
+        cost = None
+    return float(cost) if isinstance(cost, (int, float)) else None
+
+
+def _prompt_complete_session_totals(
+    records: list[dict[str, Any]], session_id: str, pricing: PriceTable
+) -> tuple[dict[str, int], float | None]:
+    session_usage = zero_usage()
+    session_cost = 0.0
+    session_known = True
+    for record in records:
+        if record.get("kind") != "prompt_complete" or record.get("session_id") != session_id:
+            continue
+        usage = normalize_usage(record.get("usage"))
+        session_usage = add_usage(session_usage, usage)
+        prior_cost = _record_cost(record, pricing)
+        if prior_cost is None:
+            session_known = False
+        else:
+            session_cost += prior_cost
+    return session_usage, session_cost if session_known else None
 
 
 def _has_prompt_complete(records: list[dict[str, Any]], session_id: str, turn_id: str) -> dict[str, Any] | None:
@@ -484,6 +529,7 @@ def _base_record(payload: dict[str, Any], kind: str) -> dict[str, Any]:
 def _handle_prompt_submit(payload: dict[str, Any], ledger: Ledger) -> None:
     record = _base_record(payload, "prompt_start")
     record["transcript_path"] = _path(payload.get("transcript_path"))
+    record["cwd"] = str(payload.get("cwd") or "")
     record["baseline"] = read_transcript_usage(record["transcript_path"]) or zero_usage()
     ledger.append(record)
 
@@ -545,6 +591,78 @@ def _handle_subagent_stop(payload: dict[str, Any], ledger: Ledger, pricing: Pric
     ledger.append(record)
 
 
+def _handle_model_request(
+    payload: dict[str, Any],
+    ledger: Ledger,
+    pricing: PriceTable,
+    desktop_notification: bool = False,
+) -> None:
+    """Record one completed (or usage-bearing failed) model response."""
+
+    status = str(payload.get("status") or "completed")
+    raw_usage = payload.get("token_usage")
+    usage = normalize_usage(raw_usage) if isinstance(raw_usage, dict) else None
+    if status == "cancelled":
+        return
+    if usage is None and status != "completed":
+        return
+    record = _base_record(payload, "model_call")
+    record.update(
+        {
+            "thread_id": str(payload.get("thread_id") or ""),
+            "transcript_path": _path(payload.get("transcript_path")),
+            "agent_id": str(payload.get("agent_id") or ""),
+            "agent_type": str(payload.get("agent_type") or ""),
+            "response_id": str(payload.get("response_id") or payload.get("responseId") or ""),
+            "request_id": str(payload.get("request_id") or payload.get("requestId") or ""),
+            "attempt_number": payload.get("attempt_number") or payload.get("attemptNumber"),
+            "status": status,
+            "usage": usage or zero_usage(),
+            "cost": pricing.estimate(record["model"], usage or zero_usage()),
+            "currency": pricing.currency,
+        }
+    )
+    ledger.append(record)
+    if desktop_notification and status == "completed":
+        # Imported lazily so the hook module stays importable on its own.
+        from .live import TranscriptTracker, build_live_info, format_progress_notification
+
+        records = ledger.read()
+        session_id = str(payload.get("session_id") or payload.get("thread_id") or "")
+        tracker = TranscriptTracker()
+        info = build_live_info(
+            records,
+            session_id,
+            pricing=pricing,
+            tracker=tracker,
+            prefer_recorded_calls=True,
+        )
+        if not info.get("has_prompt"):
+            thread_id = str(payload.get("thread_id") or "")
+            if thread_id and thread_id != session_id:
+                alternate = build_live_info(
+                    records,
+                    thread_id,
+                    pricing=pricing,
+                    tracker=tracker,
+                    prefer_recorded_calls=True,
+                )
+                if alternate.get("has_prompt"):
+                    info = alternate
+                    session_id = thread_id
+        if info.get("has_prompt"):
+            target = info.get("current") or info.get("last")
+            if target is not None:
+                from .live import format_progress_subtitle
+
+                group = f"codex-request-meter-{session_id}" if session_id else None
+                _notify_desktop(
+                    format_progress_notification(info),
+                    subtitle=format_progress_subtitle(info),
+                    group=group,
+                )
+
+
 def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -> str:
     session_id = str(payload.get("session_id", ""))
     turn_id = str(payload.get("turn_id", ""))
@@ -592,47 +710,116 @@ def _handle_stop(payload: dict[str, Any], ledger: Ledger, pricing: PriceTable) -
         "subagent_count": child_count,
         "llm_call_count": llm_call_count,
     }
-    prior = [
-        record
-        for record in records
-        if record.get("kind") == "prompt_complete" and record.get("session_id") == session_id
-    ]
-    session_usage = zero_usage()
-    session_cost = 0.0
-    session_known = True
-    for record in prior:
-        usage = normalize_usage(record.get("usage"))
-        session_usage = add_usage(session_usage, usage)
-        prior_cost = record.get("cost")
-        record_currency = record.get("currency")
-        if record_currency is None:
-            # Older records only include the currency in their display message.
-            amount = str(record.get("message", "")).partition(" tok / ")[2]
-            record_currency = amount.partition("  [")[0].rpartition(" ")[0]
-        if prior_cost is None and record.get("subagent_count") == 0:
-            prior_cost = pricing.estimate(str(record.get("model", "")), usage)
-        elif str(record_currency).upper() != pricing.currency.upper():
-            prior_cost = None
-        if isinstance(prior_cost, (int, float)):
-            session_cost += float(prior_cost)
-        else:
-            session_known = False
+    session_usage, prior_session_cost = _prompt_complete_session_totals(
+        records, session_id, pricing
+    )
     session_usage = add_usage(session_usage, aggregate)
-    if cost is None:
-        session_known = False
-    else:
-        session_cost += cost
+    session_cost = (
+        prior_session_cost + cost
+        if prior_session_cost is not None and cost is not None
+        else None
+    )
     completed["message"] = _summary_message(
         aggregate,
         cost,
         session_usage,
-        session_cost if session_known else None,
+        session_cost,
         pricing.currency,
         child_count,
         llm_call_count,
     )
     ledger.append(completed)
+    from .live import project_name_for, session_name_for, write_live_state
+
+    cwd, project_name = project_name_for(transcript_path)
+
+    write_live_state(
+        ledger.path.parent,
+        {
+            "session_id": session_id,
+            "session_name": session_name_for(session_id, transcript_path=transcript_path),
+            "turn_id": turn_id,
+            "project_name": project_name,
+            "cwd": cwd,
+            "active": False,
+            "state": "idle",
+            "updated_at": end,
+            "started_at": start,
+            "elapsed": 0.0,
+            "model": model,
+            "prompt": {
+                "tokens": aggregate["total_tokens"],
+                "input_tokens": aggregate["input_tokens"],
+                "cached_input_tokens": aggregate["cached_input_tokens"],
+                "cache_write_input_tokens": aggregate["cache_write_input_tokens"],
+                "output_tokens": aggregate["output_tokens"],
+                "cost": cost,
+                "currency": pricing.currency,
+                "calls": llm_call_count,
+                "agents": child_count,
+                "live_agents": 0,
+            },
+            "session": {
+                "tokens": session_usage["total_tokens"],
+                "cost": session_cost,
+                "currency": pricing.currency,
+            },
+        },
+    )
     return completed["message"]
+
+
+def _spawn_live_monitor(
+    payload: dict[str, Any], ledger: Ledger, pricing_path: Path
+) -> None:
+    session_id = str(payload.get("session_id") or "")
+    turn_id = str(payload.get("turn_id") or "")
+    if not session_id or not turn_id:
+        return
+    command = [
+        sys.executable,
+        "-m",
+        "codex_request_meter.live_monitor",
+        "--pricing",
+        str(pricing_path),
+        "--data-dir",
+        str(ledger.path.parent),
+        "--session",
+        session_id,
+        "--turn",
+        turn_id,
+    ]
+    try:
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _ensure_hud(ledger: Ledger) -> None:
+    from .hud import hud_binary_path
+
+    binary = hud_binary_path()
+    if not binary.exists():
+        return
+    command = [str(binary), "--state-dir", str(ledger.path.parent / "live")]
+    try:
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -661,15 +848,29 @@ def main(argv: list[str] | None = None) -> int:
         ledger = Ledger(args.data_dir)
         if event == "UserPromptSubmit":
             _handle_prompt_submit(payload, ledger)
+            _ensure_hud(ledger)
+            if args.desktop_notification:
+                _spawn_live_monitor(payload, ledger, args.pricing)
         elif event == "SubagentStart":
             _handle_subagent_start(payload, ledger)
         elif event == "SubagentStop":
             _handle_subagent_stop(payload, ledger, PriceTable.load(args.pricing))
+        elif event == "PostModelRequest":
+            _handle_model_request(
+                payload,
+                ledger,
+                PriceTable.load(args.pricing),
+                desktop_notification=args.desktop_notification,
+            )
         elif event == "Stop":
             message = _handle_stop(payload, ledger, PriceTable.load(args.pricing))
             print(json.dumps({"continue": True, "systemMessage": message}))
             if args.desktop_notification:
-                _notify_desktop(message)
+                session_id = str(payload.get("session_id") or "")
+                _notify_desktop(
+                    message,
+                    group=f"codex-request-meter-{session_id}" if session_id else None,
+                )
         return 0
     except Exception as error:  # Hooks must never stop the agent because metering failed.
         if payload.get("hook_event_name") == "Stop" if "payload" in locals() else False:

@@ -236,6 +236,61 @@ class MeterTests(unittest.TestCase):
             fresh = PriceTable.load(self.pricing_path, cc_switch_db=self.cc_switch_db)
             self.assertAlmostEqual(fresh.estimate("gpt-6.3-astra", priced), 57.08)
 
+    def test_cc_switch_provider_prefixed_models_resolve_bare_pricing(self):
+        with closing(sqlite3.connect(self.cc_switch_db)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE model_pricing (
+                    model_id TEXT PRIMARY KEY,
+                    input_cost_per_million TEXT,
+                    output_cost_per_million TEXT,
+                    cache_read_cost_per_million TEXT,
+                    cache_creation_cost_per_million TEXT
+                )
+                """
+            )
+            connection.executemany(
+                "INSERT INTO model_pricing VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("gpt-6.3-astra", "8", "40", "0.4", "10"),
+                    ("gpt-6.2-sol", "2", "10", "0.1", "2.5"),
+                ],
+            )
+            connection.commit()
+        priced = usage(1_000_000, 200_000, 1_000_000)
+        priced["cache_write_input_tokens"] = 300_000
+        for model in (
+            "ccs-krill-ai-v2/gpt-6.3-astra",
+            "ccs-krill-ai-v2/gpt-6.3-astra@high",
+            "ccs-krill-ai-v2/gpt-6.3-astra-high",
+        ):
+            with self.subTest(model=model):
+                self.assertAlmostEqual(self.pricing.estimate(model, priced), 47.08)
+        self.assertAlmostEqual(
+            self.pricing.estimate("ccs-krill-ai-v2/gpt-6.2-sol", priced),
+            11.77,
+        )
+        self.assertIsNone(self.pricing.estimate("ccs-krill-ai-v2/gpt-6.3-astra-flex", priced))
+        self.assertIsNone(self.pricing.estimate("ccs-other-provider/gpt-6.3-astra-flex", priced))
+        override = PriceTable(
+            "USD",
+            {"gpt-6.3-astra": {"input_per_million": 3, "output_per_million": 11}},
+            self.cc_switch_db,
+        )
+        self.assertEqual(
+            override.estimate("ccs-krill-ai-v2/gpt-6.3-astra", usage(1_000_000, 0, 1_000_000)),
+            14,
+        )
+        exact = PriceTable(
+            "USD",
+            {"ccs-krill-ai-v2/gpt-6.3-astra": {"input_per_million": 1, "output_per_million": 2}},
+            self.cc_switch_db,
+        )
+        self.assertEqual(
+            exact.estimate("ccs-krill-ai-v2/gpt-6.3-astra", usage(1_000_000, 0, 1_000_000)),
+            3,
+        )
+
     def test_fireworks_prices_distinguish_standard_and_flex(self):
         self.cc_switch_db.write_text("not a database", encoding="utf-8")
         priced = usage(1_000_000, 200_000, 1_000_000)
@@ -489,6 +544,39 @@ class MeterTests(unittest.TestCase):
         )
         self.assertIn("Prompt 100 tok", message)
         self.assertIn("USD n/a", message)
+
+    def test_stop_summary_prices_cc_switch_prefixed_model(self):
+        with closing(sqlite3.connect(self.cc_switch_db)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE model_pricing (
+                    model_id TEXT PRIMARY KEY,
+                    input_cost_per_million TEXT,
+                    output_cost_per_million TEXT,
+                    cache_read_cost_per_million TEXT,
+                    cache_creation_cost_per_million TEXT
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO model_pricing VALUES (?, ?, ?, ?, ?)",
+                ("gpt-6.3-astra", "8", "40", "0.4", "10"),
+            )
+            connection.commit()
+        ledger = Ledger(self.data)
+        write_transcript(self.transcript, [usage(0, 0, 0)])
+        payload = {
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "session",
+            "turn_id": "turn-prefixed",
+            "model": "ccs-krill-ai-v2/gpt-6.3-astra",
+            "transcript_path": str(self.transcript),
+        }
+        _handle_prompt_submit(payload, ledger)
+        write_transcript(self.transcript, [usage(1_000_000, 200_000, 1_000_000)])
+        message = _handle_stop(payload, ledger, self.pricing)
+        self.assertIn("USD 46.4800", message)
+        self.assertNotIn("n/a", message)
 
     def test_session_estimates_older_unpriced_turn_without_subagents(self):
         ledger = Ledger(self.data)
